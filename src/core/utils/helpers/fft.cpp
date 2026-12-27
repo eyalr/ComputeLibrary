@@ -23,7 +23,8 @@
  */
 #include "src/core/utils/helpers/fft.h"
 
-#include <numeric>
+#include <cstddef>
+#include <limits>
 
 namespace arm_compute
 {
@@ -78,44 +79,62 @@ std::vector<unsigned int> decompose_stages(unsigned int N, const std::set<unsign
 
 std::vector<unsigned int> digit_reverse_indices(unsigned int N, const std::vector<unsigned int> &fft_stages)
 {
-    std::vector<unsigned int> idx_digit_reverse;
-
-    // Early exit in case N and fft stages do not match
-    const float stages_prod =
-        std::accumulate(std::begin(fft_stages), std::end(fft_stages), (unsigned int)1, std::multiplies<unsigned int>());
-    if (stages_prod != N)
+    if (N == 0)
     {
-        return idx_digit_reverse;
+        return {};
     }
 
-    // Resize digit reverse vector
-    idx_digit_reverse.resize(N);
-
-    // Get number of radix stages
-    unsigned int n_stages = fft_stages.size();
-
-    // Scan elements
-    for (unsigned int n = 0; n < N; ++n)
+    struct Digit
     {
-        unsigned int k  = n;
-        unsigned int Nx = fft_stages[0];
+        unsigned int radix;
+        unsigned int stride;
+        unsigned int value;
+    };
 
-        // Scan stages
-        for (unsigned int s = 1; s < n_stages; ++s)
+    // Each effective radix divides the length by at least two.
+    Digit       digits[std::numeric_limits<unsigned int>::digits];
+    std::size_t digit_count = 0;
+
+    unsigned int remaining = N;
+    for (unsigned int radix : fft_stages)
+    {
+        if (radix == 1)
         {
-            // radix of stage i-th
-            unsigned int Ny = fft_stages[s];
-            unsigned int Ni = Ny * Nx;
-
-            // Update k index
-            k = (k * Ny) % Ni + (k / Nx) % Ny + Ni * (k / Ni);
-
-            // Update Nx
-            Nx *= Ny;
+            continue;
+        }
+        if (radix == 0 || remaining % radix != 0)
+        {
+            return {};
         }
 
-        // K is the index of digit-reverse
-        idx_digit_reverse[n] = k;
+        remaining /= radix;
+        digits[digit_count++] = {radix, remaining, 0};
+    }
+    if (remaining != 1)
+    {
+        return {};
+    }
+
+    std::vector<unsigned int> idx_digit_reverse(N);
+    unsigned int              reversed = 0;
+
+    // Advance the mixed-radix counter, updating the reversed index on carries.
+    for (unsigned int n = 1; n < N; ++n)
+    {
+        for (std::size_t stage = 0; stage < digit_count; ++stage)
+        {
+            auto &digit = digits[stage];
+            if (++digit.value < digit.radix)
+            {
+                reversed += digit.stride;
+                break;
+            }
+
+            digit.value = 0;
+            reversed -= (digit.radix - 1) * digit.stride;
+        }
+
+        idx_digit_reverse[n] = reversed;
     }
 
     return idx_digit_reverse;
