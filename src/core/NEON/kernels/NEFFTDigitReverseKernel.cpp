@@ -33,6 +33,7 @@
 #include "src/core/helpers/AutoConfiguration.h"
 #include "src/core/helpers/WindowHelpers.h"
 
+#include <arm_neon.h>
 #include <set>
 
 namespace arm_compute
@@ -166,9 +167,7 @@ void NEFFTDigitReverseKernel::digit_reverse_kernel_axis_0(const Window &window)
 {
     const size_t N = _input->info()->dimension(0);
 
-    // Copy the look-up buffer to a local array
-    std::vector<unsigned int> buffer_idx(N);
-    std::copy_n(reinterpret_cast<unsigned int *>(_idx->buffer()), N, buffer_idx.data());
+    const auto *indices = reinterpret_cast<const uint32_t *>(_idx->ptr_to_element(Coordinates(0)));
 
     // Input/output iterators
     Window slice = window;
@@ -176,37 +175,29 @@ void NEFFTDigitReverseKernel::digit_reverse_kernel_axis_0(const Window &window)
     Iterator in(_input, slice);
     Iterator out(_output, slice);
 
-    // Row buffers
+    // Stage the output row so an in-place shuffle cannot overwrite unread samples.
     std::vector<float> buffer_row_out(2 * N);
-    std::vector<float> buffer_row_in(2 * N);
 
     execute_window_loop(
         slice,
         [&](const Coordinates &)
         {
+            const auto *row = reinterpret_cast<const float *>(in.ptr());
             if (is_input_complex)
             {
-                // Load
-                memcpy(buffer_row_in.data(), reinterpret_cast<float *>(in.ptr()), 2 * N * sizeof(float));
-
-                // Shuffle
                 for (size_t x = 0; x < 2 * N; x += 2)
                 {
-                    size_t idx            = buffer_idx[x / 2];
-                    buffer_row_out[x]     = buffer_row_in[2 * idx];
-                    buffer_row_out[x + 1] = (is_conj ? -buffer_row_in[2 * idx + 1] : buffer_row_in[2 * idx + 1]);
+                    size_t idx            = indices[x / 2];
+                    buffer_row_out[x]     = row[2 * idx];
+                    buffer_row_out[x + 1] = (is_conj ? -row[2 * idx + 1] : row[2 * idx + 1]);
                 }
             }
             else
             {
-                // Load
-                memcpy(buffer_row_in.data(), reinterpret_cast<float *>(in.ptr()), N * sizeof(float));
-
-                // Shuffle
                 for (size_t x = 0; x < N; ++x)
                 {
-                    size_t idx            = buffer_idx[x];
-                    buffer_row_out[2 * x] = buffer_row_in[idx];
+                    size_t idx            = indices[x];
+                    buffer_row_out[2 * x] = row[idx];
                 }
             }
 
@@ -220,56 +211,56 @@ template <bool is_input_complex, bool is_conj>
 void NEFFTDigitReverseKernel::digit_reverse_kernel_axis_1(const Window &window)
 {
     const size_t Nx = _input->info()->dimension(0);
-    const size_t Ny = _input->info()->dimension(1);
 
-    // Copy the look-up buffer to a local array
-    std::vector<unsigned int> buffer_idx(Ny);
-    std::copy_n(reinterpret_cast<unsigned int *>(_idx->buffer()), Ny, buffer_idx.data());
+    const auto *indices = reinterpret_cast<const uint32_t *>(_idx->ptr_to_element(Coordinates(0)));
 
     // Output iterator
     Window slice = window;
     slice.set(0, Window::DimX);
     Iterator out(_output, slice);
 
-    // Row buffer
-    std::vector<float> buffer_row(Nx);
-
-    // Strides
-    const size_t stride_z = _input->info()->strides_in_bytes()[2];
-    const size_t stride_w = _input->info()->strides_in_bytes()[3];
+    const auto &strides = _input->info()->strides_in_bytes();
+    const auto *input   = _input->buffer() + _input->info()->offset_first_element_in_bytes();
 
     execute_window_loop(
         slice,
         [&](const Coordinates &id)
         {
-            auto        *out_ptr = reinterpret_cast<float *>(out.ptr());
-            auto        *in_ptr  = reinterpret_cast<float *>(_input->buffer() + id.z() * stride_z + id[3] * stride_w);
-            const size_t y_shuffled = buffer_idx[id.y()];
-
-            if (is_input_complex)
+            const size_t y_shuffled = indices[id.y()];
+            size_t       offset     = y_shuffled * strides[1];
+            for (size_t dim = 2; dim < Coordinates::num_max_dimensions; ++dim)
             {
-                // Shuffle the entire row into the output
-                memcpy(out_ptr, in_ptr + 2 * Nx * y_shuffled, 2 * Nx * sizeof(float));
-
-                // Conjugate if necessary
-                if (is_conj)
-                {
-                    for (size_t x = 0; x < 2 * Nx; x += 2)
-                    {
-                        out_ptr[x + 1] = -out_ptr[x + 1];
-                    }
-                }
+                offset += id[dim] * strides[dim];
             }
-            else
-            {
-                // Shuffle the entire row into the buffer
-                memcpy(buffer_row.data(), in_ptr + Nx * y_shuffled, Nx * sizeof(float));
+            const auto *in_ptr  = reinterpret_cast<const float *>(input + offset);
+            auto       *out_ptr = reinterpret_cast<float *>(out.ptr());
 
-                // Copy the buffer to the output, with a zero imaginary part
-                for (size_t x = 0; x < 2 * Nx; x += 2)
+            if (is_input_complex && !is_conj)
+            {
+                memcpy(out_ptr, in_ptr, 2 * Nx * sizeof(float));
+                return;
+            }
+
+            const auto zero = vdupq_n_f32(0.f);
+            size_t     x    = 0;
+            for (; x + 4 <= Nx; x += 4)
+            {
+                float32x4x2_t values;
+                if (is_input_complex)
                 {
-                    out_ptr[x] = buffer_row[x / 2];
+                    values        = vld2q_f32(in_ptr + 2 * x);
+                    values.val[1] = vnegq_f32(values.val[1]);
                 }
+                else
+                {
+                    values = {vld1q_f32(in_ptr + x), zero};
+                }
+                vst2q_f32(out_ptr + 2 * x, values);
+            }
+            for (; x < Nx; ++x)
+            {
+                out_ptr[2 * x]     = in_ptr[is_input_complex ? 2 * x : x];
+                out_ptr[2 * x + 1] = is_input_complex ? -in_ptr[2 * x + 1] : 0.f;
             }
         },
         out);

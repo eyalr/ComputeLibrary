@@ -27,6 +27,7 @@
 #include "arm_compute/runtime/NEON/functions/NEFFTConvolutionLayer.h"
 #include "arm_compute/runtime/Tensor.h"
 
+#include "src/core/NEON/kernels/NEFFTDigitReverseKernel.h"
 #include "tests/datasets/SmallConvolutionLayerDataset.h"
 #include "tests/framework/Asserts.h"
 #include "tests/framework/datasets/Datasets.h"
@@ -34,6 +35,9 @@
 #include "tests/NEON/Accessor.h"
 #include "tests/validation/fixtures/FFTFixture.h"
 #include "tests/validation/Validation.h"
+
+#include <cmath>
+#include <cstring>
 
 namespace arm_compute
 {
@@ -68,6 +72,64 @@ constexpr float          tolerance_num = 0.07f; /**< Tolerance number */
 } // namespace
 TEST_SUITE(NEON)
 TEST_SUITE(FFT1D)
+
+DATA_TEST_CASE(DigitReverseAxis1PaddedRows,
+               framework::DatasetMode::ALL,
+               zip(make("Channels", {1U, 2U, 2U}), make("Conjugate", {false, false, true})),
+               channels,
+               conjugate)
+{
+    const TensorShape shape(5U, 3U, 2U, 1U, 2U);
+    TensorInfo        input_info(shape, channels, DataType::F32);
+    TensorInfo        output_info(shape, 2, DataType::F32);
+    TensorInfo        index_info(TensorShape(3U), 1, DataType::U32);
+    index_info.extend_padding(PaddingSize(0, 1, 0, 2));
+    input_info.extend_padding(PaddingSize(1, 3, 2, 1));
+    output_info.extend_padding(PaddingSize(2, 1, 1, 2));
+
+    Tensor input;
+    Tensor output;
+    Tensor indices;
+    input.allocator()->init(input_info);
+    output.allocator()->init(output_info);
+    indices.allocator()->init(index_info);
+
+    NEFFTDigitReverseKernel kernel;
+    kernel.configure(&input, &output, &indices, FFTDigitReverseKernelInfo{1, conjugate});
+    input.allocator()->allocate();
+    output.allocator()->allocate();
+    indices.allocator()->allocate();
+
+    const unsigned int shuffled_rows[] = {1, 2, 0};
+    std::memcpy(indices.ptr_to_element(Coordinates(0)), shuffled_rows, sizeof(shuffled_rows));
+    std::memset(input.buffer(), 0, input_info.total_size());
+    std::memset(output.buffer(), 0xff, output_info.total_size());
+
+    execute_window_loop(kernel.window(),
+                        [&](const Coordinates &id)
+                        {
+                            auto *ptr = reinterpret_cast<float *>(input.ptr_to_element(id));
+                            ptr[0]    = id.x() + 8 * id.y() + 32 * id.z() + 64 * id[4];
+                            if (channels == 2)
+                            {
+                                ptr[1] = id.x() == 0 ? -0.f : ptr[0] + 0.5f;
+                            }
+                        });
+    kernel.run(kernel.window(), ThreadInfo{});
+    execute_window_loop(kernel.window(),
+                        [&](const Coordinates &id)
+                        {
+                            Coordinates shuffled = id;
+                            shuffled.set(1, shuffled_rows[id.y()]);
+                            const auto *in            = reinterpret_cast<const float *>(input.ptr_to_element(shuffled));
+                            const auto *out           = reinterpret_cast<const float *>(output.ptr_to_element(id));
+                            const float expected_imag = channels == 1 ? 0.f : (conjugate ? -in[1] : in[1]);
+                            ARM_COMPUTE_EXPECT(out[0] == in[0], framework::LogLevel::ERRORS);
+                            ARM_COMPUTE_EXPECT(out[1] == expected_imag, framework::LogLevel::ERRORS);
+                            ARM_COMPUTE_EXPECT(std::signbit(out[1]) == std::signbit(expected_imag),
+                                               framework::LogLevel::ERRORS);
+                        });
+}
 
 // *INDENT-OFF*
 // clang-format off
